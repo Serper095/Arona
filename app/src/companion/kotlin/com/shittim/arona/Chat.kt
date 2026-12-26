@@ -16,9 +16,9 @@ import java.security.MessageDigest
 
 object LlamaEngine {
     init { System.loadLibrary("arona_llama") }
-    external fun nativeLoad(path: String, context: Int, layers: Int, flash: Boolean): Boolean
+    external fun nativeLoad(path: String, context: Int, layers: Int, flash: Boolean, resident: Boolean): Boolean
     external fun nativeIsLoaded(): Boolean
-    external fun nativeGenerate(prompt: ByteArray, limit: Int, temperature: Float, topK: Int, topP: Float): ByteArray
+    external fun nativeGenerate(prompt: ByteArray, limit: Int, temperature: Float, topK: Int, topP: Float, reuse: Boolean): ByteArray
     external fun nativeAbortGeneration()
     external fun nativeUnload()
     external fun nativeDebugStats(): ByteArray
@@ -124,7 +124,7 @@ class Chat(private val app: Application) : AndroidViewModel(app) {
             try {
                 work()
             } catch (e: Throwable) {
-                result = if (cancelled || e is CancellationException) "Остановлено"
+                result = if (cancelled) "Остановлено"
                          else e.message ?: "Не удалось выполнить запрос"
             } finally {
                 if (pending.isNotEmpty()) draft = pending
@@ -245,65 +245,25 @@ class Chat(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun tuneVulkan() = task("Подготовка Vulkan…") {
+    var longTest = false
+        private set
+    var testing = false
+        private set
+    fun tuneVulkan(stress: Boolean = false, full: Boolean = false) = task("Подготовка Vulkan…") {
         check(ready()) { "Сначала установи GGUF" }
-        val prompts = listOf(
-            "Сколько будет два плюс два? Ответь цифрой.",
-            "Составь подробный план прогулки весной из пяти пунктов. Начни с 1.",
-            "Прочитай заметки о поездке. " + (1..10).joinToString(" ") { "День $it. Утром мы шли вдоль реки, а вечером читали книги в парке." } +
-                " Перечисли три занятия из заметок и объясни, чем каждое интересно."
-        )
-        var stable = 0
-        var fastest = 0.0
-        val reference = mutableMapOf<Int,String>()
-        val report = mutableListOf<String>()
-        profile.set("gpu",0)
-        profile.set("flash",false)
-        profile.set("gpuReport","")
-        for (layers in listOf(0,4,12,99)) {
-            val label = when(layers) { 0 -> "CPU"; 99 -> "Все слои"; else -> "GPU · $layers сл." }
-            val speeds = mutableListOf<Double>()
-            try {
-                for ((i, prompt) in prompts.withIndex()) {
-                    status.value = "$label · ${i+1}/3"
-                    val answer = local("Отвечай по-русски.", emptyList(), prompt, 64, layers)
-                    val data = JSONObject(stats)
-                    check(data.getString("backend").startsWith(if(layers==0) "CPU" else "Vulkan") &&
-                        data.getInt("tokens")>0 && data.getString("stop_reason") in listOf("eog","max_tokens","end_of_turn","eos","user_turn")
-                        && answer.isNotBlank() && !answer.contains('\uFFFD')) { "Неполный ответ" }
-                    val normalized = answer.trim().lowercase()
-                    val prefix = normalized.take(16)
-                    if(layers==0) reference[i] = prefix
-                    val matchesCpu = reference[i] == prefix
-                    android.util.Log.i("AronaTest","check $layers/$i prefixMatch=$matchesCpu tokens=${data.getInt("tokens")}")
-                    when (i) {
-                        0 -> check(normalized.length < 60 && Regex("""\b(4|четыре)\b""").containsMatchIn(normalized))
-                        1 -> check(data.getInt("tokens") >= 16 && (matchesCpu || listOf("прогул", "парк", "весн", "утр", "маршрут").any { it in normalized }))
-                        2 -> check(data.getInt("tokens") >= 16 && (matchesCpu || listOf("рек", "книг", "парк", "чтен", "чита").any { it in normalized }))
-                    }
-                    speeds.add(data.getDouble("tok_per_sec"))
-                    android.util.Log.i("AronaTest","$label pass ${i+1}: ${stats.substringBefore(", \"logs\"")}")
-                }
-                val median = speeds.sorted()[1]
-                if (median > fastest) {
-                    stable = layers
-                    fastest = median
-                    profile.set("gpu", stable)
-                }
-                report.add("$label · %.1f ток/с".format(median))
-                profile.set("gpuReport",report.joinToString("\n"))
-                if (layers > 0 && median < 2.0) break
-            } catch (e: Exception) {
-                currentCoroutineContext().ensureActive()
-                android.util.Log.w("AronaTest","Test failed at $layers: ${e.javaClass.simpleName}")
-                report.add("$label · ошибка")
-                engine.close()
-                if(layers!=0) break
+        testing = true
+        longTest = stress
+        try {
+            val lab = VulkanLab(app,profile,{ status.value = it },{ engine.close() }) { mode, prompt, limit, reuse ->
+                val answer = local("Отвечай по-русски.", emptyList(), prompt, limit, mode.layers, mode.resident, reuse)
+                answer to stats
             }
+            completion = if(stress) lab.endurance(full) else lab.compare()
+        } finally {
+            testing = false
+            longTest = false
+            engine.close()
         }
-        profile.set("gpuReport",report.joinToString("\n"))
-        if (fastest == 0.0) error("Тесты не пройдены. Проверь модель и контекст.")
-        completion = "Тест завершён · " + if (stable==0) "выбран CPU" else if(stable==99) "все слои на GPU" else "GPU · $stable сл."
     }
 
     fun testModel() = task("Проверяю локальную генерацию…") {
@@ -313,11 +273,11 @@ class Chat(private val app: Application) : AndroidViewModel(app) {
         android.util.Log.i("AronaTest", "Local generation OK: " + stats.take(200))
     }
 
-    private suspend fun local(system: String, context: List<Turn>, question: String, limit: Int = 384, testLayers: Int? = null): String {
+    private suspend fun local(system: String, context: List<Turn>, question: String, limit: Int = 384, testLayers: Int? = null, resident: Boolean = profile.flag("resident"), reuse: Boolean = true): String {
         check(ready()) { "Выбери модель в настройках" }
         val size = profile.number("ctx",4096).coerceIn(2048,8192)
         val layers = testLayers ?: profile.number("gpu").coerceIn(0,99)
-        val flash = layers == 0 && profile.flag("flash")
+        val flash = testLayers == null && layers == 0 && profile.flag("flash")
         currentCoroutineContext().ensureActive()
         val prompt = if (profile.flag("qwen")) buildString {
             append("<|im_start|>system\n$system /no_think<|im_end|>\n")
@@ -346,6 +306,8 @@ class Chat(private val app: Application) : AndroidViewModel(app) {
             putByteArray("prompt", prompt.toByteArray())
             putInt("size", size)
             putInt("layers", layers)
+            putBoolean("reuse",reuse)
+            putBoolean("resident", layers > 0 && resident)
             putBoolean("flash", flash)
             putInt("limit", limit)
             putFloat("temp", profile.number("temp",100).coerceIn(1,200)/100f)

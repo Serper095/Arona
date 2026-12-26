@@ -28,6 +28,7 @@ struct GenStat {
     long long promptMs = 0;
     long long totalMs = 0;
     int tokens = 0;
+    int reused = 0;
     double tokPerSec = 0.0;
     std::string stopReason; // eog | end_of_turn | eos | user_turn | max_tokens | error
 };
@@ -121,13 +122,16 @@ static void trimIncompleteUtf8Tail(std::string &s) {
     s.resize(lastGood);
 }
 
+static std::vector<llama_token> cachedTokens;
+
 static void freeAll() {
+    cachedTokens.clear();
     if (g_ctx) { llama_free(g_ctx); g_ctx = nullptr; }
     if (g_model) { llama_model_free(g_model); g_model = nullptr; }
     g_loadedPath.clear();
 }
 
-// Очистка KV-cache перед каждым generate (без истории — сервис stateless).
+// Explicitly reset the context on a cache miss.
 static void clearKv() {
     if (g_ctx) llama_memory_clear(llama_get_memory(g_ctx), true);
 }
@@ -156,7 +160,7 @@ static bool bytesFromArray(JNIEnv *env, jbyteArray arr, std::string &out) {
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_shittim_arona_LlamaEngine_nativeLoad(
-        JNIEnv *env, jobject thiz, jstring modelPath, jint contextSize, jint gpuLayers, jboolean flash) {
+        JNIEnv *env, jobject thiz, jstring modelPath, jint contextSize, jint gpuLayers, jboolean flash, jboolean resident) {
     std::lock_guard<std::mutex> lock(g_mutex);
     traceStage("load:start");
     std::string path;
@@ -187,10 +191,12 @@ Java_com_shittim_arona_LlamaEngine_nativeLoad(
     cparams.n_ctx = contextSize > 0 ? (uint32_t) contextSize : 2048;
     cparams.n_threads = 6;
     cparams.n_threads_batch = 6;
-    cparams.offload_kqv = false;
-    cparams.op_offload = false;
-    cparams.n_batch = gpuLayers > 0 ? 32 : 128;
-    cparams.n_ubatch = gpuLayers > 0 ? 32 : 128;
+    cparams.offload_kqv = gpuLayers > 0 && resident;
+    cparams.op_offload = gpuLayers >= 99 && resident;
+    // The vector path also handles prompt tokens on Adreno. Large matrix
+    // dispatches can exceed the mobile driver timeout on long prompts.
+    cparams.n_batch = gpuLayers > 0 ? (resident ? 1 : 32) : 128;
+    cparams.n_ubatch = cparams.n_batch;
     cparams.cb_eval = nullptr;
     if (flash) {
         cparams.flash_attn = true;
@@ -243,7 +249,7 @@ static std::vector<llama_token> tokenize(const llama_model *model, const std::st
 // Возвращает jbyteArray с сырыми UTF-8 байтами (кириллица безопасна).
 extern "C" JNIEXPORT jbyteArray JNICALL
 Java_com_shittim_arona_LlamaEngine_nativeGenerate(
-        JNIEnv *env, jobject thiz, jbyteArray promptBytes, jint maxTokens, jfloat temperature, jint topK, jfloat topP) try {
+        JNIEnv *env, jobject thiz, jbyteArray promptBytes, jint maxTokens, jfloat temperature, jint topK, jfloat topP, jboolean reuse) try {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_abort.store(false);
     traceStage("generate:start");
@@ -253,9 +259,6 @@ Java_com_shittim_arona_LlamaEngine_nativeGenerate(
         traceStage("generate:empty-prompt");
         return toByteArray(env, "");
     }
-
-    traceStage("kv_clear");
-    clearKv();
 
     traceStage("tokenize");
     std::vector<llama_token> tokens = tokenize(g_model, prompt, true);
@@ -267,12 +270,25 @@ Java_com_shittim_arona_LlamaEngine_nativeGenerate(
     if (limit <= 0) { traceStage("generate:no-room"); return toByteArray(env, ""); }
 
     long long t0 = nowMs();
+    // Only reuse a contiguous, matching sequence. Re-evaluate the last input
+    // token for logits, even when the prompt is exactly the same.
+    auto mem = llama_get_memory(g_ctx);
+    size_t common = 0;
+    if (reuse && !cachedTokens.empty() && llama_memory_seq_pos_min(mem, 0) == 0 &&
+            llama_memory_seq_pos_max(mem, 0) == (llama_pos)cachedTokens.size() - 1) {
+        while (common + 1 < tokens.size() && common < cachedTokens.size() &&
+               tokens[common] == cachedTokens[common]) ++common;
+        if (common && !llama_memory_seq_rm(mem, 0, (llama_pos)common, -1)) common = 0;
+    }
+    cachedTokens.clear();
+    if (!common) clearKv();
+    g_lastStat.reused = (int)common;
 
     // Prefill чанками по n_batch: никогда не превышаем GGML_ASSERT(batch.n_tokens <= n_batch).
     const int32_t chunk = (int32_t) llama_n_batch(g_ctx);
     llama_batch batch = llama_batch_init(chunk, 0, 1);
     bool prefillOk = true;
-    for (size_t off = 0; off < tokens.size() && prefillOk; off += (size_t) chunk) {
+    for (size_t off = common; off < tokens.size() && prefillOk; off += (size_t) chunk) {
         if (g_abort.load()) { prefillOk = false; break; }
         int32_t n = (int32_t) std::min<size_t>((size_t) chunk, tokens.size() - off);
         batch.n_tokens = n;
@@ -351,9 +367,11 @@ Java_com_shittim_arona_LlamaEngine_nativeGenerate(
 
         llama_batch b2 = llama_batch_get_one(&ntok, 1);
         if (llama_decode(g_ctx, b2)) { stopReason = "error"; break; }
+        tokens.push_back(ntok);
         ntok = llama_sampler_sample(smpl, g_ctx, -1);
     }
     llama_sampler_free(smpl);
+    if (stopReason != "error" && stopReason != "aborted") cachedTokens.swap(tokens);
 
     // Обрезаем стоп-маркеры и всё после них в сырых байтах (до конверсии).
     std::string raw_bytes(reinterpret_cast<const char *>(out_bytes.data()), out_bytes.size());
@@ -404,7 +422,8 @@ Java_com_shittim_arona_LlamaEngine_nativeGenerate(
     return arr;
 } catch (const std::exception &error) {
     LOGE("Native generation failed: %s", error.what());
-    env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "Backend failure");
+    const bool lost = std::strstr(error.what(), "DeviceLost") != nullptr;
+    env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), lost ? "DeviceLost" : "Backend failure");
     return nullptr;
 }
 
@@ -425,9 +444,9 @@ Java_com_shittim_arona_LlamaEngine_nativeDebugStats(JNIEnv *env, jobject thiz) {
     while (!logs.empty() && logs.back() == '\n') logs.pop_back();
     char head[512];
     snprintf(head, sizeof(head),
-             "{\"prompt_ms\": %lld, \"total_ms\": %lld, \"tokens\": %d, "
+             "{\"reused\": %d, \"prompt_ms\": %lld, \"total_ms\": %lld, \"tokens\": %d, "
              "\"tok_per_sec\": %.2f, \"stop_reason\": \"%s\", \"backend\": \"%s\", \"logs\": \"",
-             g_lastStat.promptMs, g_lastStat.totalMs, g_lastStat.tokens,
+             g_lastStat.reused, g_lastStat.promptMs, g_lastStat.totalMs, g_lastStat.tokens,
              g_lastStat.tokPerSec, g_lastStat.stopReason.c_str(), g_backendName.c_str());
     std::string esc;
     for (char c : logs) {

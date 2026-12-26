@@ -20,8 +20,8 @@ android {
         applicationId = "com.shittim.arona"
         minSdk = 33
         targetSdk = 35
-        versionCode = 6
-        versionName = "3.2"
+        versionCode = 7
+        versionName = "3.3"
 
         ndk {
             abiFilters += if (project.hasProperty("arona.emulator")) "x86_64" else "arm64-v8a"
@@ -32,7 +32,7 @@ android {
                 arguments += listOf(
                     "-DCMAKE_BUILD_TYPE=Release",
                     "-DARONA_VULKAN=" + (if (project.hasProperty("arona.vulkan"))
-                        project.property("arona.vulkan").toString() else if (project.hasProperty("arona.emulator")) "OFF" else "OFF"),
+                        project.property("arona.vulkan").toString() else "OFF"),
                     "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
                     "-DANDROID_STL=c++_shared",
                     "-DCMAKE_MAKE_PROGRAM=" + (System.getenv("ANDROID_HOME")
@@ -55,6 +55,7 @@ android {
             isMinifyEnabled = false
         }
         release {
+            applicationIdSuffix = ".community"
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

@@ -1,9 +1,18 @@
 #extension GL_EXT_shader_16bit_storage : require
-// Single column, single row per workgroup. Read packed GGUF blocks with
-// 32-bit loads, avoiding aliasing and runtime-sized shared arrays on Adreno.
+#if USE_SUBGROUP_ADD
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+// One row per workgroup. Each group of 32 lanes reads one 256-weight
+// superblock, dequantizing eight values per lane without expanding the matrix.
 layout(local_size_x = 64) in;
+#ifdef DATA_A_Q4_K
 layout(std430,binding = 0) readonly buffer A { uint words[]; };
-layout(std430,binding = 1) readonly buffer B { B_TYPE x[]; };
+#else
+// Q6_K has a 210-byte stride and is aligned only to 16 bits.
+layout(std430,binding = 0) readonly buffer A { uint16_t halfwords[]; };
+#endif
+layout(std430,binding = 1) readonly buffer B { B_TYPE_VEC4 x[]; };
 layout(std430,binding = 2) writeonly buffer D { float y[]; };
 layout(push_constant) uniform Params {
     uint cols, strideA, strideB, rows;
@@ -11,39 +20,51 @@ layout(push_constant) uniform Params {
     uint ne02, ne12, broadcast2, broadcast3;
 } pc;
 
-uint octet(uint addr) {
-    return (words[addr >> 2u] >> ((addr & 3u) * 8u)) & 255u;
+vec4 bytes4(uint value) {
+    return vec4((uvec4(value) >> uvec4(0,8,16,24)) & 255u);
 }
-
-float weight(uint blockIndex, uint k) {
 #ifdef DATA_A_Q4_K
-    uint base = blockIndex * 144u;
-    vec2 d = unpackHalf2x16(words[base >> 2u]);
-    uint group = k >> 5u;
-    uint low = group & 3u;
-    uint sc = octet(base + 4u + low);
-    uint mn = octet(base + 8u + low);
-    uint extra = octet(base + 12u + low);
-    uint scale = group < 4u ? sc & 63u : (extra & 15u) | ((sc >> 6u) << 4u);
-    uint bias = group < 4u ? mn & 63u : (extra >> 4u) | ((mn >> 6u) << 4u);
-    uint bits = octet(base + 16u + (group >> 1u) * 32u + (k & 31u));
-    uint q = (bits >> ((group & 1u) * 4u)) & 15u;
-    return d.x * float(scale * q) - d.y * float(bias);
-#else
-    uint base = blockIndex * 210u;
-    uint pair = octet(base + 208u) | (octet(base + 209u) << 8u);
-    float d = unpackHalf2x16(pair).x;
-    uint halfBlock = k >> 7u;
-    uint group = (k >> 5u) & 3u;
-    uint lane = k & 31u;
-    uint lo = octet(base + halfBlock * 64u + lane + (group & 1u) * 32u);
-    uint hi = octet(base + 128u + halfBlock * 32u + lane);
-    uint q = ((lo >> ((group >> 1u) * 4u)) & 15u) | (((hi >> (group * 2u)) & 3u) << 4u);
-    int scale = int(octet(base + 192u + (k >> 4u)));
-    if (scale > 127) scale -= 256;
-    return d * float(scale * (int(q) - 32));
-#endif
+float blockDot(uint blockId, uint offset, uint lane) {
+    uint base = blockId * 36u;
+    vec2 d = unpackHalf2x16(words[base]);
+    uint pair = lane >> 3u;
+    uint shift = (pair & 1u) * 16u;
+    uint scales = words[base+1u] >> shift;
+    uint mins = words[base+2u] >> shift;
+    uint extra = words[base+3u] >> shift;
+    uint s = pair < 2u ? (scales & 0x3f3fu) : ((extra & 0x0f0fu) | ((scales & 0xc0c0u) >> 2u));
+    uint m = pair < 2u ? (mins & 0x3f3fu) : (((extra >> 4u) & 0x0f0fu) | ((mins & 0xc0c0u) >> 2u));
+    uint q = words[base+4u+lane];
+    vec4 lo = bytes4(q & 0x0f0f0f0fu);
+    vec4 hi = bytes4((q >> 4u) & 0x0f0f0f0fu);
+    uint index = offset + 16u * pair + (lane & 7u);
+    vec4 a = vec4(x[index]);
+    vec4 b = vec4(x[index+8u]);
+    vec4 weights0 = lo * (d.x * float(s & 63u)) - (d.y * float(m & 63u));
+    vec4 weights1 = hi * (d.x * float(s >> 8u)) - (d.y * float(m >> 8u));
+    return dot(a, weights0) + dot(b, weights1);
 }
+#else
+uint read32(uint index) {
+    return uint(halfwords[index]) | (uint(halfwords[index+1u]) << 16u);
+}
+float blockDot(uint blockId, uint offset, uint lane) {
+    uint base = blockId * 105u;
+    float d = unpackHalf2x16(uint(halfwords[base+104u])).x;
+    uint halfIndex = lane >> 4u;
+    uint part = lane & 15u;
+    uint q = read32(base + 2u * lane);
+    uint hi = read32(base + 64u + halfIndex * 16u + (part & 7u) * 2u) >> ((part >> 3u) * 2u);
+    vec4 lo0 = bytes4((q & 0x0f0f0f0fu) | ((hi & 0x03030303u) << 4u)) - 32.0;
+    vec4 lo1 = bytes4(((q >> 4u) & 0x0f0f0f0fu) | (hi & 0x30303030u)) - 32.0;
+    uint si = base + 96u + 4u * halfIndex + (part >> 3u);
+    int sh = int((part >> 2u) & 1u) * 8;
+    float s0 = float(bitfieldExtract(int(uint(halfwords[si])), sh, 8));
+    float s1 = float(bitfieldExtract(int(uint(halfwords[si+2u])), sh, 8));
+    uint index = offset + halfIndex * 32u + part;
+    return d * (s0 * dot(vec4(x[index]),lo0) + s1 * dot(vec4(x[index+16u]),lo1));
+}
+#endif
 
 shared float sums[64];
 void main() {
@@ -54,10 +75,25 @@ void main() {
                   (batch % pc.ne12) / pc.broadcast2;
     uint first = (aBatch * pc.batchA + row * pc.cols) >> 8u;
     uint lane = gl_LocalInvocationID.x;
+    uint xBase = batch * pc.batchB / 4u;
     float sum = 0.0;
-    for (uint col = lane; col < pc.cols; col += 64u) {
-        sum += weight(first + (col >> 8u), col & 255u) * float(x[batch * pc.batchB + col]);
+    for (uint i = lane >> 5u; i < (pc.cols >> 8u); i += 2u) {
+        sum += blockDot(first+i, xBase+i*64u, lane & 31u);
     }
+#if USE_SUBGROUP_ADD
+    sum = subgroupAdd(sum);
+    if (gl_NumSubgroups == 1u) {
+        if (lane == 0u) y[batch*pc.batchD+row] = sum;
+        return;
+    }
+    if (subgroupElect()) sums[gl_SubgroupID] = sum;
+    barrier();
+    if (lane == 0u) {
+        float total = 0.0;
+        for (uint i = 0u; i < gl_NumSubgroups; i++) total += sums[i];
+        y[batch*pc.batchD+row] = total;
+    }
+#else
     sums[lane] = sum;
     barrier();
     for (uint stepSize = 32u; stepSize > 0u; stepSize >>= 1u) {
@@ -65,4 +101,5 @@ void main() {
         barrier();
     }
     if (lane == 0u) y[batch * pc.batchD + row] = sums[0];
+#endif
 }

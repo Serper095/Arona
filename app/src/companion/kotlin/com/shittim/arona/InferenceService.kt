@@ -1,6 +1,7 @@
 package com.shittim.arona
 
 import android.app.Service
+import android.app.Application
 import android.content.*
 import android.os.*
 import android.system.Os
@@ -27,7 +28,7 @@ open class InferenceService : Service() {
             Os.setenv("GGML_VK_VISIBLE_DEVICES", "", true)
         } else {
             // Keep the mobile driver on simple compute pipelines.
-            for (feature in listOf("F16", "FUSION", "COOPMAT", "COOPMAT2", "INTEGER_DOT_PRODUCT", "MULTI_ADD")) {
+            for (feature in listOf("F16", "COOPMAT", "COOPMAT2", "INTEGER_DOT_PRODUCT", "MULTI_ADD")) {
                 Os.setenv("GGML_VK_DISABLE_$feature", "1", true)
             }
         }
@@ -46,6 +47,12 @@ open class InferenceService : Service() {
                     val result = try {
                         compute(id, args)
                     } catch (e: Throwable) {
+                        // A lost Vulkan device stays invalid in the process-wide ggml singleton.
+                        // Disconnect just the isolated GPU worker. The UI can bind a fresh one.
+                        if (gpu && e.message?.contains("DeviceLost", true) == true &&
+                            Application.getProcessName().endsWith(":gpu")) {
+                            kotlin.system.exitProcess(0)
+                        }
                         Bundle().apply { putString("error", e.message ?: "Ошибка движка") }
                     }
                     active.compareAndSet(id, 0)
@@ -64,9 +71,10 @@ open class InferenceService : Service() {
         val size = args.getInt("size", 2048)
         val layers = if (gpu) args.getInt("layers") else 0
         val flash = args.getBoolean("flash")
-        val key = "${model.name}/${model.lastModified()}/$size/$layers/$flash"
+        val resident = gpu && args.getBoolean("resident")
+        val key = "${model.name}/${model.lastModified()}/$size/$layers/$flash/$resident"
         if (!LlamaEngine.nativeIsLoaded() || LlamaEngine.loadedConfig != key) {
-            check(LlamaEngine.nativeLoad(model.path, size, layers, flash)) {
+            check(LlamaEngine.nativeLoad(model.path, size, layers, flash, resident)) {
                 "Движок не смог открыть GGUF. Проверь модель и свободную память."
             }
             LlamaEngine.loadedConfig = key
@@ -78,7 +86,7 @@ open class InferenceService : Service() {
         check(active.get() == id) { "Остановлено" }
         val bytes = LlamaEngine.nativeGenerate(
             requireNotNull(args.getByteArray("prompt")), args.getInt("limit", 384),
-            args.getFloat("temp", 1f), args.getInt("topK", 64), args.getFloat("topP", .95f)
+            args.getFloat("temp", 1f), args.getInt("topK", 64), args.getFloat("topP", .95f), args.getBoolean("reuse")
         )
         return Bundle().apply {
             putByteArray("answer", bytes)

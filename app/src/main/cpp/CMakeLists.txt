@@ -1,6 +1,14 @@
 cmake_minimum_required(VERSION 3.22.1)
 project(arona_llama)
 
+# Keep the host account and checkout paths out of __FILE__ and diagnostics
+# embedded in the Android libraries, including FetchContent dependencies.
+if(ANDROID AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    add_compile_options("-ffile-prefix-map=${CMAKE_BINARY_DIR}=build"
+                        "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=src"
+                        "-ffile-prefix-map=${ANDROID_NDK}=ndk")
+endif()
+
 # llama.cpp b6214 — локальный tarball в third_party (без git-клона при сборке).
 include(FetchContent)
 
@@ -132,4 +140,20 @@ if(TARGET ggml-vulkan)
             file(WRITE "${PATH_COMP}" "${UPDATED}")
         endif()
     endforeach()
+endif()
+# ARONA_DOT_KERNEL: use subgroup arithmetic only for our fixed kernels.
+if(TARGET ggml-vulkan)
+    file(READ "${VK_SOURCE}" VK_ORIG)
+    set(VK_TEXT "${VK_ORIG}")
+    foreach(KERNEL q4_k q6_k)
+        foreach(DTYPE f32 f16)
+            foreach(PROP len data)
+                set(ARRAY "arr_dmmv_${KERNEL}_${DTYPE}_f32_${PROP}")
+                string(REPLACE "${ARRAY}[s]" "${ARRAY}[device->subgroup_add]" VK_TEXT "${VK_TEXT}")
+            endforeach()
+        endforeach()
+    endforeach()
+    if(NOT VK_ORIG STREQUAL VK_TEXT)
+        file(WRITE "${VK_SOURCE}" "${VK_TEXT}")
+    endif()
 endif()

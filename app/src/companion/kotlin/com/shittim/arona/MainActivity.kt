@@ -209,7 +209,20 @@ class MainActivity : AppCompatActivity() {
         if(intent.action==Intent.ACTION_ASSIST) input.requestFocus()
     }
 
+    private var beforeStress: Float? = null
     private fun render() {
+        if (chat.longTest && beforeStress == null) {
+            val p = window.attributes
+            beforeStress = p.screenBrightness
+            p.screenBrightness = 0.12f
+            window.attributes = p
+        } else if (!chat.longTest && beforeStress != null) {
+            val p = window.attributes
+            p.screenBrightness = beforeStress!!
+            window.attributes = p
+            beforeStress = null
+        }
+        info.keepScreenOn = chat.testing
         mode.text = when {
             chat.incognito -> "Временный чат · локально"
             chat.cloud() -> "Облако · " + chat.setting("model")
@@ -577,8 +590,15 @@ class MainActivity : AppCompatActivity() {
             "Автотест Vulkan" to {
                 if (chat.busy) toast("Идёт генерация") else AlertDialog.Builder(this)
                     .setTitle("Проверка Vulkan")
-                    .setMessage("До 12 локальных запросов. Отключаем Flash Attention и сравниваем CPU с несколькими режимами GPU. Выберем самый быстрый по медиане. При скорости GPU ниже 2 ток/с дальнейшую нагрузку остановим. Результаты — в настройках генерации.")
+                    .setMessage("Сравнение выберет самый быстрый режим CPU или GPU без Flash Attention. Длинный тест проверяет лучший GPU за 30 минут. Экран останется включённым. При нагреве тест остановится. Отчёт в настройках генерации.")
                     .setPositiveButton("Запустить") { _,_ -> chat.tuneVulkan() }
+                    .setNeutralButton("30 минут") { _,_ ->
+                        AlertDialog.Builder(this).setTitle("Нагрузка Vulkan")
+                            .setMessage("30 минут с паузами для охлаждения. При 39,6 °C тест ждёт остывания, при 42 °C останавливается. Яркость окна временно снизится. Не закрывай приложение. Для остановки нажми «Стоп».")
+                            .setPositiveButton("Лучший GPU") { _,_ -> chat.tuneVulkan(stress=true) }
+                            .setNeutralButton("Все слои") { _,_ -> chat.tuneVulkan(stress=true, full=true) }
+                            .setNegativeButton("Отмена",null).show()
+                    }
                     .setNegativeButton("Отмена",null).show()
             },
             "Проверить генерацию" to { if(chat.busy) toast("Идёт генерация") else chat.testModel() },
@@ -619,7 +639,7 @@ class MainActivity : AppCompatActivity() {
             }
         }, {
             if (chat.incognito) "Хранится только в памяти" else if (chat.cloud()) chat.setting("model").take(22)
-            else "Контекст ${profile.number("ctx",4096)} · v3.2"
+            else "Контекст ${profile.number("ctx",4096)} · v3.3"
         })
     }
 
@@ -666,7 +686,9 @@ class MainActivity : AppCompatActivity() {
                     if(it==0) "CPU" else "GPU · $it сл."
                 }
                 hint("При сбое Vulkan запрос повторится на CPU. Flash Attention доступен в режиме CPU.")
-                if(profile.value("gpuReport").isNotEmpty()) hint("Последний тест · медиана\n"+profile.value("gpuReport"))
+                flag("resident","Кэш внимания на GPU")
+                if(profile.value("stressReport").isNotEmpty()) hint("Длинный тест\n"+profile.value("stressReport"))
+                if(profile.value("gpuReport").isNotEmpty()) hint("Скорость без обработки запроса\n"+profile.value("gpuReport"))
                 entry("ctx","Контекст в токенах · 2048–8192","4096",2048..8192)
                 flag("flash","Flash Attention и кэш Q8")
                 flag("qwen","Шаблон Qwen / ChatML")
