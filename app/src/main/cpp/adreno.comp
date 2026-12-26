@@ -1,0 +1,68 @@
+#extension GL_EXT_shader_16bit_storage : require
+// Single column, single row per workgroup. Read packed GGUF blocks with
+// 32-bit loads, avoiding aliasing and runtime-sized shared arrays on Adreno.
+layout(local_size_x = 64) in;
+layout(std430,binding = 0) readonly buffer A { uint words[]; };
+layout(std430,binding = 1) readonly buffer B { B_TYPE x[]; };
+layout(std430,binding = 2) writeonly buffer D { float y[]; };
+layout(push_constant) uniform Params {
+    uint cols, strideA, strideB, rows;
+    uint batchA, batchB, batchD;
+    uint ne02, ne12, broadcast2, broadcast3;
+} pc;
+
+uint octet(uint addr) {
+    return (words[addr >> 2u] >> ((addr & 3u) * 8u)) & 255u;
+}
+
+float weight(uint blockIndex, uint k) {
+#ifdef DATA_A_Q4_K
+    uint base = blockIndex * 144u;
+    vec2 d = unpackHalf2x16(words[base >> 2u]);
+    uint group = k >> 5u;
+    uint low = group & 3u;
+    uint sc = octet(base + 4u + low);
+    uint mn = octet(base + 8u + low);
+    uint extra = octet(base + 12u + low);
+    uint scale = group < 4u ? sc & 63u : (extra & 15u) | ((sc >> 6u) << 4u);
+    uint bias = group < 4u ? mn & 63u : (extra >> 4u) | ((mn >> 6u) << 4u);
+    uint bits = octet(base + 16u + (group >> 1u) * 32u + (k & 31u));
+    uint q = (bits >> ((group & 1u) * 4u)) & 15u;
+    return d.x * float(scale * q) - d.y * float(bias);
+#else
+    uint base = blockIndex * 210u;
+    uint pair = octet(base + 208u) | (octet(base + 209u) << 8u);
+    float d = unpackHalf2x16(pair).x;
+    uint halfBlock = k >> 7u;
+    uint group = (k >> 5u) & 3u;
+    uint lane = k & 31u;
+    uint lo = octet(base + halfBlock * 64u + lane + (group & 1u) * 32u);
+    uint hi = octet(base + 128u + halfBlock * 32u + lane);
+    uint q = ((lo >> ((group >> 1u) * 4u)) & 15u) | (((hi >> (group * 2u)) & 3u) << 4u);
+    int scale = int(octet(base + 192u + (k >> 4u)));
+    if (scale > 127) scale -= 256;
+    return d * float(scale * (int(q) - 32));
+#endif
+}
+
+shared float sums[64];
+void main() {
+    uint row = gl_WorkGroupID.x + gl_WorkGroupID.z * gl_NumWorkGroups.x;
+    if (row >= pc.rows) return;
+    uint batch = gl_WorkGroupID.y;
+    uint aBatch = (batch / pc.ne12 / pc.broadcast3) * pc.ne02 +
+                  (batch % pc.ne12) / pc.broadcast2;
+    uint first = (aBatch * pc.batchA + row * pc.cols) >> 8u;
+    uint lane = gl_LocalInvocationID.x;
+    float sum = 0.0;
+    for (uint col = lane; col < pc.cols; col += 64u) {
+        sum += weight(first + (col >> 8u), col & 255u) * float(x[batch * pc.batchB + col]);
+    }
+    sums[lane] = sum;
+    barrier();
+    for (uint stepSize = 32u; stepSize > 0u; stepSize >>= 1u) {
+        if (lane < stepSize) sums[lane] += sums[lane + stepSize];
+        barrier();
+    }
+    if (lane == 0u) y[batch * pc.batchD + row] = sums[0];
+}

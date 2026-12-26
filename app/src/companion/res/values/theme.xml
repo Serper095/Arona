@@ -1,0 +1,8 @@
+<resources>
+    <color name="ic_launcher_background">#101D34</color>
+    <style name="Arona" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">#0C1424</item>
+        <item name="colorAccent">#83E4F9</item>
+        <item name="android:fontFamily">sans</item>
+    </style>
+</resources>

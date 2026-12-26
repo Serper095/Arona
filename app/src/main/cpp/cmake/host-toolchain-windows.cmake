@@ -1,0 +1,4 @@
+file(TO_CMAKE_PATH "$ENV{ARONA_MINGW}" MINGW_ROOT)
+set(CMAKE_C_COMPILER "${MINGW_ROOT}/bin/clang.exe")
+set(CMAKE_CXX_COMPILER "${MINGW_ROOT}/bin/clang++.exe")
+set(CMAKE_EXE_LINKER_FLAGS_INIT "-static")
